@@ -86,6 +86,8 @@ MAX_ATTEMPTS            = 30
 RECENT_POSTS_CHECK          = 20
 RECENT_SIMILARITY_THRESHOLD = 0.35
 MIN_TOPIC_DIVERSITY         = 3
+PROMPT_RECENT_HEADLINES     = 30   # сколько тем показываем модели как «уже было»
+THEME_RECENT_POSTS          = 40   # глубина окна проверки повтора темы
 
 MAX_ARTICLE_CHARS = 2500
 MIN_ARTICLE_CHARS = 300
@@ -253,40 +255,118 @@ class FactsState:
                 return True
         return False
 
-    def mark_posted(self, uid: str, url: str, title: str, text: str, topic: str):
-        self.data["posted_ids"].append(uid)
+    def mark_used(self, uid: str, url: str):
+        """Помечает статью как обработанную (без добавления в опубликованные)."""
+        if uid not in self.data["posted_ids"]:
+            self.data["posted_ids"].append(uid)
         self.data["posted_ids"] = self.data["posted_ids"][-500:]
 
         normalized_url = url.split('?')[0].split('#')[0].rstrip('/')
         if "posted_urls" not in self.data:
             self.data["posted_urls"] = []
-        self.data["posted_urls"].append(normalized_url)
+        if normalized_url not in self.data["posted_urls"]:
+            self.data["posted_urls"].append(normalized_url)
         self.data["posted_urls"] = self.data["posted_urls"][-500:]
+        self.save()
 
-        self.data["posts"].append({"title": title, "text": text, "topic": topic})
+    def mark_posted(self, uid: str, url: str, title: str, text: str, topic: str,
+                    headline: str = "", post_text: str = ""):
+        self.mark_used(uid, url)
+        self.data["posts"].append({
+            "title": title,
+            "text": text,
+            "topic": topic,
+            "headline": headline,
+            "post": post_text,
+        })
         self.data["posts"] = self.data["posts"][-500:]
-
         self.data["topics"].append(topic)
         self.data["topics"] = self.data["topics"][-100:]
-
         self.save()
 
     def _similarity(self, a: str, b: str) -> float:
         return combined_similarity(a, b)
 
+    def _post_keywords(self, p: dict) -> Set[str]:
+        """Ключевые слова поста. Для старых записей (без headline/post) —
+        по тексту статьи: она и задавала тему."""
+        if p.get("headline") or p.get("post"):
+            return theme_keywords(f"{p.get('headline', '')} {p.get('post', '')}")
+        return theme_keywords(p.get("text", "")[:900])
+
+    def recent_headlines(self, n: int = PROMPT_RECENT_HEADLINES) -> List[str]:
+        out = []
+        for p in self.data["posts"][-n:]:
+            h = (p.get("headline") or "").strip()
+            if not h:
+                # legacy-запись: первая осмысленная строка статьи
+                for line in (p.get("text") or "").split("\n"):
+                    line = line.strip()
+                    if len(line) >= 30 and not looks_like_junk_article(line):
+                        h = line[:120]
+                        break
+            if not h:
+                continue
+            h = re.sub(r"\s+", " ", h).strip()
+            if h and not looks_like_junk_article(h):
+                out.append(h)
+        return out
+
     def is_duplicate(self, title: str, text: str) -> bool:
-        for p in self.data["posts"]:
-            if p["title"] == title:
+        norm = re.sub(r"\s+", " ", (title or "").lower()).strip()
+        for p in self.data["posts"][-100:]:
+            h = re.sub(r"\s+", " ", (p.get("headline") or "").lower()).strip()
+            if h and h == norm:
                 return True
         return False
 
     def is_too_similar_to_recent(self, title: str, text: str) -> bool:
         recent = self.data["posts"][-RECENT_POSTS_CHECK:]
         for p in recent:
-            sim = self._similarity(text, p["text"])
+            sim = self._similarity(text, p.get("post") or p.get("text", ""))
             if sim >= RECENT_SIMILARITY_THRESHOLD:
                 logger.info(f"🔁 Similar to recent post: sim={sim:.2f}")
                 return True
+        return False
+
+    def is_repeated_theme(self, headline: str, post_text: str,
+                          recent_n: int = THEME_RECENT_POSTS) -> bool:
+        """Проверка повтора темы по опубликованным постам.
+
+        Три независимых признака:
+        1) совпадение по смысловому кластеру (фрактал, коллайдер, чёрная дыра…) — сразу повтор;
+        2) хотя бы два недавних поста делят с новым >= 2 ключевых слова;
+        3) какое-то ключевое слово нового поста уже встречалось >= 2 раз
+           в последних recent_n заголовках/постах (тема выработана).
+        """
+        kws = theme_keywords(f"{headline} {post_text}")
+        if not kws:
+            return False
+        recent = self.data["posts"][-recent_n:]
+        freq = Counter()
+        hits = 0
+        for p in recent:
+            pk = self._post_keywords(p)
+            if not pk:
+                continue
+            inter = pk & kws
+            # совпадение по смысловому кластеру (фрактал, коллайдер, чёрная дыра…) —
+            # это то же самое явление, даже если статья другая
+            strong = [w for w in inter if w.startswith("кластер:")]
+            if strong:
+                logger.info(f"🔁 Тема уже выходила (кластер: {strong[:3]})")
+                return True
+            for w in inter:
+                freq[w] += 1
+            if len(inter) >= 2:
+                hits += 1
+                if hits >= 2:
+                    logger.info(f"🔁 Тема уже выходила (совпадение по словам: {sorted(inter)[:4]})")
+                    return True
+        hot = [w for w, c in freq.items() if c >= 2]
+        if hot:
+            logger.info(f"🔁 Тема выработана, слово уже в {max(freq[w] for w in hot)} постах: {hot[:3]}")
+            return True
         return False
 
     def needs_diversity(self) -> Optional[str]:
@@ -315,6 +395,60 @@ STOP_WORDS = {
     "которая","которое","которые","можно","нужно","должен","может","будет","были",
     "быть","стало","стал","одно","один","одна","раз","два","три","лет","год",
 }
+
+EN_STOP_WORDS = {
+    "about", "after", "again", "against", "also", "among", "another", "because", "been", "before",
+    "being", "between", "both", "could", "did", "does", "doing", "during", "each", "every", "from",
+    "further", "have", "having", "here", "into", "itself", "more", "most", "much", "must", "only",
+    "other", "over", "same", "should", "some", "such", "than", "that", "their", "them", "then",
+    "there", "these", "they", "this", "those", "through", "under", "until", "very", "were", "what",
+    "when", "where", "which", "while", "will", "with", "would", "your", "years", "year", "many",
+    "much", "used", "using", "first", "found", "study", "studies", "researchers", "research",
+    "scientists", "people", "time", "times", "made", "make", "into", "most", "new", "now",
+}
+
+# Служебные слова, которые встречаются в каждом втором посте и не являются темой
+THEME_STOP_WORDS = {
+    "учёны", "учены", "иссле", "команд", "резуль", "вперв", "около", "более", "менее", "всего",
+    "может", "могут", "после", "через", "также", "тогда", "своих", "котор", "этого", "своей",
+    "вмест", "кроме", "всех", "среди", "проце", "поэто", "приме", "когда", "того", "этом",
+    "расск", "получ", "показа", "выясн", "обнаруж", "оказал", "являе", "состав", "помощ",
+    "ученые", "специ", "экспе", "работ", "автор", "сообщ", "данны", "инфор", "решен", "нашли",
+    "произв", "извест", "говори", "счита", "ответ", "вопрос", "людей", "челов", "жизни",
+    "назад", "тысяч", "проце", "около", "годах", "годы", "конце",
+}
+
+def _stem(word: str) -> str:
+    s = word[:6]
+    return s.rstrip("аеиоуыяюьйaeiouy")
+
+THEME_CANON = [
+    (r"\b(фрактал|мандельброт|серпинск|коха|снежинк|fractal|mandelbrot)", "кластер:фрактал"),
+    (r"\b(альцгейм|деменц|бляшк|amyloid)", "кластер:альцгеймер"),
+    (r"\b(озон)", "кластер:озон"),
+    (r"\b(мантия|тектони|землетряс|сейсм)", "кластер:сейсмо"),
+    (r"\b(графен|graphene)", "кластер:графен"),
+    (r"\b(коллайдер|lhc|адронн)", "кластер:коллайдер"),
+    (r"\b(чёрн[а-я]* дыр|черн[а-я]* дыр|black hole)", "кластер:чёрная дыра"),
+    (r"\b(транспорт|перевозк)", "кластер:перевозка"),
+]
+
+def theme_keywords(text: str) -> Set[str]:
+    """Ключевые слова темы: нормализация + грубый стемминг (ru/en) + синонимы."""
+    t = text.lower()
+    out: Set[str] = set()
+    for pat, canon in THEME_CANON:
+        if re.search(pat, t):
+            out.add(canon)
+    t = re.sub(r"[^a-zа-я0-9ё]+", " ", t)
+    for w in t.split():
+        if len(w) < 5 or w in STOP_WORDS or w in EN_STOP_WORDS:
+            continue
+        st = _stem(w)
+        if len(st) < 4 or st in THEME_STOP_WORDS:
+            continue
+        out.add(st)
+    return out
 
 def normalize_text(s: str) -> Set[str]:
     s = s.lower()
@@ -350,20 +484,24 @@ def bigram_jaccard(a: str, b: str) -> float:
 def combined_similarity(a: str, b: str) -> float:
     return 0.6 * jaccard_similarity(a, b) + 0.4 * bigram_jaccard(a, b)
 
+TOPIC_PATTERNS = [
+    ("math",    r"\b(фрактал|мандельброт|серпинск|коха|геометр|математ|тополог|теорем|числ|fractal|mandelbrot|geometry|mathemat|topolog|theorem)"),
+    ("brain",   r"\b(мозг|нейрон|памят|психик|психолог|сознан|brain|neuron|memory|cognit|psycholog)"),
+    ("habits",  r"\b(привычк|мотивац|продуктивн|habit|productiv|motivat)"),
+    ("space",   r"\b(космо|планет|звезд|галактик|марс|венер|спутник|комет|астроном|телескоп|лун[аеы]|space|planet|galax|star|astronom|telescop|nasa|orbit)"),
+    ("history", r"\b(рим|египет|фараон|импери|царь|царя|археолог|древн|истори|средневек|античност|history|ancient|roman|medieval|archaeolog|emperor|century)"),
+    ("health",  r"\b(диабет|сердц|здоров|диет|ожирен|болезн|иммун|вирус|вакцин|рака|опухол|health|disease|immun|vaccin|cancer|heart)"),
+    ("nature",  r"\b(животн|природ|эволюц|биолог|растен|океан|климат|слон|кит|птиц|акул|насеком|animal|nature|evolut|biolog|plant|ocean|climate|species)"),
+    ("tech",    r"\b(нейросет|искусственн|робот|компьютер|интернет|алгоритм|квантов|технолог|изобрет|ai|robot|computer|algorithm|quantum|technolog|invent|internet)"),
+    ("food",    r"\b(кофе|чай|сахар|еда|еды|продукт|кухн|рецепт|food|coffee|tea|sugar|recipe)"),
+    ("physics", r"\b(физик|частиц|атом|лазер|магнит|коллайдер|ускорител|physics|particle|laser|magnet|accelerator)"),
+]
+
 def extract_topic(text: str) -> str:
     t = text.lower()
-    if any(w in t for w in ("мозг", "нейрон", "память", "сон", "психик")):
-        return "brain"
-    if any(w in t for w in ("привычк", "мотиваци", "продуктивност")):
-        return "habits"
-    if any(w in t for w in ("планет", "космос", "звезд", "галактик", "венер", "марс", "спутник")):
-        return "space"
-    if any(w in t for w in ("рим", "египет", "фараон", "импер", "цар", "археолог", "древн", "век")):
-        return "history"
-    if any(w in t for w in ("диабет", "сердц", "здоров", "диета", "ожирен", "болезн")):
-        return "health"
-    if any(w in t for w in ("животн", "природ", "вид", "эволюц", "биолог")):
-        return "nature"
+    for name, pat in TOPIC_PATTERNS:
+        if re.search(pat, t):
+            return name
     return "other"
 
 # ===== Бан-листы =====
@@ -526,6 +664,14 @@ def generate_hashtags(post_text: str) -> str:
         base_tags = ["#здоровье", "#наука"]
     elif topic == "nature":
         base_tags = ["#природа", "#биология", "#наука"]
+    elif topic == "math":
+        base_tags = ["#математика", "#наука"]
+    elif topic == "tech":
+        base_tags = ["#технологии", "#наука"]
+    elif topic == "food":
+        base_tags = ["#еда", "#наука"]
+    elif topic == "physics":
+        base_tags = ["#физика", "#наука"]
     else:
         base_tags = ["#наука", "#факты"]
 
@@ -604,6 +750,27 @@ async def http_get_with_retry(session: aiohttp.ClientSession, url: str, retries:
     return None
 
 # ===== Извлечение текста =====
+JUNK_ARTICLE_PATTERNS = [
+    "become a subscribing member", "every print subscription comes with full digital access",
+    "this is a human-written story voiced by ai", "please indicate which",
+    "advent calendar of history puzzles", "this page contains content provided by riddle",
+    "we ask for your permission before anything is loaded", "add us on google",
+    "never miss a story that brings joy", "this article is an excerpt from atomic habits",
+    "для просмотра анимации необходимо включить javascript",
+    "вы сможете увидеть эту публикацию в личном кабинете",
+    "щелкните мышью по объектам на плакате", "расписание работы коллайдера",
+    "подпишитесь на наш канал", "зарегистрируйтесь чтобы читать",
+]
+
+def looks_like_junk_article(text: str) -> bool:
+    """Отсев страниц-заглушек: подписки, «включите JavaScript», опросы, реклама."""
+    head = text[:600].lower()
+    if any(p in head for p in JUNK_ARTICLE_PATTERNS):
+        return True
+    full = text.lower()
+    hits = sum(1 for p in JUNK_ARTICLE_PATTERNS if p in full)
+    return hits >= 2
+
 def extract_article_text(html: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
     for script in soup(["script", "style", "nav", "footer", "header"]):
@@ -675,6 +842,9 @@ async def fetch_article_from_source(session: aiohttp.ClientSession, url: str) ->
             text = extract_article_text(html2)
             if len(text) < MIN_ARTICLE_CHARS:
                 continue
+            if looks_like_junk_article(text):
+                logger.info(f"Skip junk page: {art}")
+                continue
             return FactItem(url=art, title=art, text=text, uid=uid)
         return None
     else:
@@ -683,6 +853,9 @@ async def fetch_article_from_source(session: aiohttp.ClientSession, url: str) ->
         text = extract_article_text(html)
         if len(text) < MIN_ARTICLE_CHARS:
             logger.info(f"Too short article: {url}")
+            return None
+        if looks_like_junk_article(text):
+            logger.info(f"Skip junk page: {url}")
             return None
         uid = make_uid(url)
         return FactItem(url=url, title=url, text=text, uid=uid)
@@ -731,6 +904,11 @@ FACT_PROMPT = """
 
 Если в тексте НЕТ конкретного факта/кейса — верни «SKIP».
 Если текст про новости, политику, суды, санкции, права человека — верни «SKIP».
+
+Темы, которые УЖЕ вышли в канале (не повторяй их и не пересказывай ту же мысль другими словами):
+{recent}
+
+Если статья про одну из этих тем — верни «SKIP».
 
 Длина поста — строго 600–800 символов вместе с пробелами и эмодзи (абсолютный максимум 900).
 Лучше короче, чем оборвать мысль. Верни только текст поста, без пояснений.
@@ -795,7 +973,9 @@ async def groq_complete(prompt: str, max_tokens: int, temperature: float) -> Tup
         return None, None
 
 async def call_groq_fact(item: FactItem) -> Optional[str]:
-    prompt = FACT_PROMPT.format(article=item.text)
+    recent = state.recent_headlines(PROMPT_RECENT_HEADLINES)
+    recent_block = "\n".join(f"— {h}" for h in recent) if recent else "— (пока пусто)"
+    prompt = FACT_PROMPT.format(article=item.text, recent=recent_block)
     for max_tok in GEN_MAX_TOKENS_STEPS:
         content, finish = await groq_complete(prompt, max_tok, temperature=0.9)
         if content is None:
@@ -945,7 +1125,7 @@ async def main():
         def reject(it: FactItem, reason: str):
             nonlocal rejected
             logger.info(reason)
-            state.mark_posted(it.uid, it.url, it.title, it.text, extract_topic(it.text))
+            state.mark_used(it.uid, it.url)
             rejected += 1
 
         for it in items:
@@ -957,11 +1137,6 @@ async def main():
 
             attempts += 1
             logger.info(f"🔍 [{attempts}/{MAX_ATTEMPTS}] {it.url}")
-
-            if state.is_duplicate(it.title, it.text) or state.is_too_similar_to_recent(it.title, it.text):
-                state.mark_posted(it.uid, it.url, it.title, it.text, extract_topic(it.text))
-                duplicates_skipped += 1
-                continue
 
             post_text = await call_groq_fact(it)
             if not post_text:
@@ -1015,10 +1190,19 @@ async def main():
                 reject(it, "Banned topic, skip")
                 continue
 
+            # 4) повтор темы: сверяем заголовок и текст с уже опубликованным
+            headline = post_text.strip().split("\n", 1)[0].strip()
+            if state.is_duplicate(headline, post_text) or state.is_repeated_theme(headline, post_text):
+                duplicates_skipped += 1
+                reject(it, f"Repeated theme, skip: {headline[:80]}")
+                continue
+
             await send_to_telegram(session, post_text, it.url)
             await send_to_vk(session, post_text, it.url)
 
-            state.mark_posted(it.uid, it.url, it.title, it.text, extract_topic(it.text))
+            state.mark_posted(it.uid, it.url, it.title, it.text,
+                              extract_topic(f"{headline} {post_text}"),
+                              headline=headline, post_text=post_text)
             posts_done += 1
 
         logger.info(f"📊 Done: {posts_done} posted, {rejected} rejected, {duplicates_skipped} duplicates")
