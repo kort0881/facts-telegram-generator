@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """Проверка антиповтора тем на реальной ленте канала (офлайн, без сети/Groq).
 
-Запуск: python tests/test_theme_dedup.py
+Запуск: pytest -q tests/test_theme_dedup.py
+        или python tests/test_theme_dedup.py
 """
 import os
 import sys
@@ -12,10 +13,10 @@ os.environ.setdefault("GROQ_API_KEY", "test")
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test")
 os.environ.setdefault("CHANNEL_ID", "test")
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import facts_generator as fg  # noqa: E402
 
-# Реальные посты канала «Что ты не знал» (номера сообщений → заголовок), сверху старые
+# Реальные посты канала «Что ты не знал» (номер сообщения → заголовок), сверху старые
 FEED = [
     ("1074", "В 1904 году шведский математик Хельге фон Кох опубликовал кривую, получаемую из трёх копий своей «кривой Коха»."),
     ("1082", "Гигантская альдабра Джонатан, родившийся в 1832 году, отмечает почти 194 года жизни."),
@@ -33,10 +34,9 @@ FEED = [
 ]
 
 
-def build_state():
+def _state_with_first_posts():
     tmp = tempfile.mkdtemp()
-    path = os.path.join(tmp, "facts_state.json")
-    st = fg.FactsState(path)
+    st = fg.FactsState(os.path.join(tmp, "facts_state.json"))
     for mid, headline in FEED[:6]:
         st.mark_posted(f"fact_{mid}", f"https://example.com/{mid}",
                        f"https://example.com/{mid}", headline, "other",
@@ -44,49 +44,48 @@ def build_state():
     return st
 
 
-def check(cond, msg):
-    print(("OK   " if cond else "FAIL ") + msg)
-    if not cond:
-        raise SystemExit(1)
+def test_fractal_repeat_is_blocked():
+    st = _state_with_first_posts()
+    assert st.is_repeated_theme(
+        "🌀 Фракталы Ньютона: как квадратный корень стал картинкой 🎨",
+        "Фракталы Ньютона — фрактал, полученный методом Ньютона.",
+    ), "фрактал Ньютона после Коха/Серпинского должен отсекаться"
+    assert st.is_repeated_theme(
+        "Драконий фрактал: кривая дракона",
+        "Учёные описали фрактал дракона, самоподобная кривая.",
+    ), "драконий фрактал должен отсекаться"
 
 
-def main():
-    st = build_state()
-    # 1. «Фракталы Ньютона» после кривой Коха и фрактала Серпинского — повтор
-    check(st.is_repeated_theme("🌀 Фракталы Ньютона: как квадратный корень стал картинкой 🎨",
-                               "Фракталы Ньютона — фрактал, полученный методом Ньютона."),
-          "фрактал Ньютона после Коха/Серпинского отсекается")
-    # 2. Драконий фрактал — тоже повтор
-    check(st.is_repeated_theme("Драконий фрактал: кривая дракона",
-                               "Учёные описали фрактал дракона, самоподобная кривая."),
-          "драконий фрактал отсекается")
-    # 3. «42 тыс лет» — тот же сюжет, что и «Древний транспорт на острова»
-    check(st.is_repeated_theme(FEED[6][1], FEED[6][1]),
-          "повтор сюжета «42 000 лет перевозка» отсекается")
-    # 4. Совершенно другая тема — проходит
-    check(not st.is_repeated_theme("🦅 Кошмар для мартышек: ястребы вешали их с утёса 🦍",
-                                   "В 1930-х годах наблюдатели описали охоту ястреба на мартышек."),
-          "новая тема (ястребы и мартышки) проходит")
-    check(not st.is_repeated_theme("🚀 Рекорд LHC: 13,6 ТэВ за один удар 🚀",
-                                   "В 2023 году коллайдер LHC разогнал протоны до 13,6 ТэВ."),
-          "новая тема (LHC) проходит")
-    # 5. Топики теперь различают математику и «другое»
-    check(fg.extract_topic(FEED[0][1]) == "math", "extract_topic: кривая Коха → math")
-    check(fg.extract_topic("Фракталы Ньютона") == "math", "extract_topic: фрактал → math")
-    check(fg.extract_topic("🍼🐘 Слёзы и трубные приветствия: как слонёнок нашёл семью") == "nature",
-          "extract_topic: слонёнок → nature")
-    # 6. Заглушки источников отсеиваются
-    check(fg.looks_like_junk_article("Every print subscription comes with full digital access. "
-                                     "This is a human-written story voiced by AI."),
-          "junk: подписочная заглушка Science News")
-    check(fg.looks_like_junk_article("Вы сможете увидеть эту публикацию в личном кабинете. "
-                                     "Для просмотра анимации необходимо включить JavaScript."),
-          "junk: заглушка PostNauka")
-    check(not fg.looks_like_junk_article("В 1979 году Бенуа Мандельброт описал множество, "
-                                         "итерации которого ограничены."),
-          "нормальный текст не считается заглушкой")
-    print("все проверки прошли")
+def test_near_duplicate_story_is_blocked():
+    st = _state_with_first_posts()
+    assert st.is_repeated_theme(FEED[6][1], FEED[6][1]), \
+        "повтор сюжета «42 000 лет перевозка» должен отсекаться"
 
 
-if __name__ == "__main__":
-    main()
+def test_new_themes_pass():
+    st = _state_with_first_posts()
+    assert not st.is_repeated_theme(
+        "🦅 Кошмар для мартышек: ястребы вешали их с утёса 🦍",
+        "В 1930-х годах наблюдатели описали охоту ястреба на мартышек.",
+    ), "новая тема (ястребы и мартышки) не должна блокироваться"
+    assert not st.is_repeated_theme(
+        "🚀 Рекорд LHC: 13,6 ТэВ за один удар 🚀",
+        "В 2023 году коллайдер LHC разогнал протоны до 13,6 ТэВ.",
+    ), "новая тема (LHC) не должна блокироваться"
+
+
+def test_extract_topic():
+    assert fg.extract_topic(FEED[0][1]) == "math"
+    assert fg.extract_topic("Фракталы Ньютона") == "math"
+    assert fg.extract_topic("🍼🐘 Слёзы и трубные приветствия: как слонёнок нашёл семью") == "nature"
+
+
+def test_junk_article_filter():
+    assert fg.looks_like_junk_article(
+        "Every print subscription comes with full digital access. "
+        "This is a human-written story voiced by AI.")
+    assert fg.looks_like_junk_article(
+        "Вы сможете увидеть эту публикацию в личном кабинете. "
+        "Для просмотра анимации необходимо включить JavaScript.")
+    assert not fg.looks_like_junk_article(
+        "В 1979 году Бенуа Мандельброт описал множество, итерации которого ограничены.")
