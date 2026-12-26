@@ -816,7 +816,6 @@ RSS_FEEDS = [
     "https://elementy.ru/rss/news",
     "https://naked-science.ru/rss",
     "https://postnauka.ru/rss",
-    "https://indicator.ru/rss",
     "https://www.snexplores.org/feed",
     "https://greatergood.berkeley.edu/rss",
 ]
@@ -826,8 +825,26 @@ async def fetch_rss_links(session: aiohttp.ClientSession, feed_url: str) -> List
     data = await http_get_with_retry(session, feed_url, retries=2)
     if not data:
         return []
+    raw = data.encode("utf-8", "ignore") if isinstance(data, str) else data
+    # Не HTML-страница вместо ленты (например, auth-controller / блокировка)
+    head = raw[:512].lstrip().lower()
+    if head and not (head.startswith(b"<?xml") or head.startswith(b"<rss")
+                    or head.startswith(b"<feed") or b"<rss" in head or b"<feed" in head):
+        logger.info(f"RSS skip (not xml): {feed_url}")
+        return []
     try:
-        root = ET.fromstring(data.encode("utf-8", "ignore") if isinstance(data, str) else data)
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        # Толерантный ремонт: NASA отдаёт атрибуты склеенными без пробела
+        # (`...apod/"xmlns:media="...`), плюс вырезаем запрещённые в XML
+        # управляющие символы. Повторяем разбор один раз.
+        repaired = re.sub(rb'"(?=[A-Za-z_][\w.:-]*=)', b'" ', raw)
+        repaired = re.sub(rb'[\x00-\x08\x0b\x0c\x0e-\x1f]', b'', repaired)
+        try:
+            root = ET.fromstring(repaired)
+        except Exception as e:
+            logger.info(f"RSS parse error {feed_url}: {e}")
+            return []
     except Exception as e:
         logger.info(f"RSS parse error {feed_url}: {e}")
         return []
@@ -846,7 +863,8 @@ async def fetch_rss_links(session: aiohttp.ClientSession, feed_url: str) -> List
             low = link.lower()
             # не берём ссылки на саму ленту/соседние фиды — только статьи
             if (low.endswith((".xml", ".rss", "/feed", "/feed/", "/rss", "/rss/"))
-                    or "/rss/" in low or low.rstrip("/") == feed_url.lower().rstrip("/")):
+                    or "/rss/" in low or low.rstrip("/") == feed_url.lower().rstrip("/")
+                    or urlparse(link).path in ("", "/")):
                 continue
             out.append(link)
         if len(out) >= 40:
