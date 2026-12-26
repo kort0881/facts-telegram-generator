@@ -28,6 +28,7 @@ import time
 import hashlib
 import logging
 import unicodedata
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Optional, List, Set, Tuple
 from urllib.parse import urlparse, urljoin
@@ -331,42 +332,33 @@ class FactsState:
 
     def is_repeated_theme(self, headline: str, post_text: str,
                           recent_n: int = THEME_RECENT_POSTS) -> bool:
-        """Проверка повтора темы по опубликованным постам.
+        """Проверка, что это буквально тот же сюжет, а не просто смежные слова.
 
-        Три независимых признака:
-        1) совпадение по смысловому кластеру (фрактал, коллайдер, чёрная дыра…) — сразу повтор;
-        2) хотя бы два недавних поста делят с новым >= 2 ключевых слова;
-        3) какое-то ключевое слово нового поста уже встречалось >= 2 раз
-           в последних recent_n заголовках/постах (тема выработана).
+        Повтором считается только:
+        1) совпадение по смысловому кластеру (фрактал, коллайдер, чёрная дыра…) — то же явление;
+        2) почти одинаковый заголовок (similarity >= 0.6) с одним из недавних постов.
+
+        Общие слова вроде «возник», «нибуд», «част» поводом пропускать пост НЕ являются:
+        тема считается новой, если факт в ней другой.
         """
         kws = theme_keywords(f"{headline} {post_text}")
         if not kws:
             return False
+        norm_h = re.sub(r"\s+", " ", (headline or "").lower()).strip()
         recent = self.data["posts"][-recent_n:]
-        freq = Counter()
-        hits = 0
         for p in recent:
             pk = self._post_keywords(p)
             if not pk:
                 continue
             inter = pk & kws
-            # совпадение по смысловому кластеру (фрактал, коллайдер, чёрная дыра…) —
-            # это то же самое явление, даже если статья другая
             strong = [w for w in inter if w.startswith("кластер:")]
             if strong:
                 logger.info(f"🔁 Тема уже выходила (кластер: {strong[:3]})")
                 return True
-            for w in inter:
-                freq[w] += 1
-            if len(inter) >= 2:
-                hits += 1
-                if hits >= 2:
-                    logger.info(f"🔁 Тема уже выходила (совпадение по словам: {sorted(inter)[:4]})")
-                    return True
-        hot = [w for w, c in freq.items() if c >= 2]
-        if hot:
-            logger.info(f"🔁 Тема выработана, слово уже в {max(freq[w] for w in hot)} постах: {hot[:3]}")
-            return True
+            ph = re.sub(r"\s+", " ", (p.get("headline") or "").lower()).strip()
+            if norm_h and ph and combined_similarity(norm_h, ph) >= 0.6:
+                logger.info(f"🔁 Тема уже выходила (похожий заголовок: {ph[:80]})")
+                return True
         return False
 
     def needs_diversity(self) -> Optional[str]:
@@ -807,6 +799,80 @@ def extract_article_links(base_url: str, html: str) -> List[str]:
             out.append(l)
     return out[:20]
 
+# ===== RSS-ленты: свежие статьи без парсинга главных страниц =====
+RSS_FEEDS = [
+    "https://www.sciencedaily.com/rss/all.xml",
+    "https://www.sciencenews.org/feed",
+    "https://www.livescience.com/feeds/all",
+    "https://www.smithsonianmag.com/rss/latest_articles/",
+    "https://www.archaeology.org/feed",
+    "https://www.mentalfloss.com/feeds/all.rss",
+    "https://www.space.com/feeds/all",
+    "https://science.nasa.gov/feed/",
+    "https://www.popularmechanics.com/rss/all.xml/",
+    "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
+    "https://www.historyextra.com/feed/",
+    "https://nplus1.ru/rss",
+    "https://elementy.ru/rss/news",
+    "https://naked-science.ru/rss",
+    "https://postnauka.ru/rss",
+    "https://indicator.ru/rss",
+    "https://www.snexplores.org/feed",
+    "https://greatergood.berkeley.edu/rss",
+]
+
+async def fetch_rss_links(session: aiohttp.ClientSession, feed_url: str) -> List[str]:
+    """Возвращает ссылки на статьи из RSS/Atom-ленты."""
+    data = await http_get_with_retry(session, feed_url, retries=2)
+    if not data:
+        return []
+    try:
+        root = ET.fromstring(data.encode("utf-8", "ignore") if isinstance(data, str) else data)
+    except Exception as e:
+        logger.info(f"RSS parse error {feed_url}: {e}")
+        return []
+    out: List[str] = []
+    for el in root.iter():
+        tag = el.tag.split("}")[-1].lower()
+        link = None
+        if tag == "link":
+            href = (el.attrib.get("href") or "").strip()
+            text = (el.text or "").strip()
+            if href.startswith(("http://", "https://")):
+                link = href
+            elif text.startswith(("http://", "https://")):
+                link = text
+        if link and link not in out:
+            low = link.lower()
+            # не берём ссылки на саму ленту/соседние фиды — только статьи
+            if (low.endswith((".xml", ".rss", "/feed", "/feed/", "/rss", "/rss/"))
+                    or "/rss/" in low or low.rstrip("/") == feed_url.lower().rstrip("/")):
+                continue
+            out.append(link)
+        if len(out) >= 40:
+            break
+    return out
+
+async def collect_rss_candidates(session: aiohttp.ClientSession) -> List[str]:
+    """Собирает ссылки из всех RSS-лент, отбрасывая уже опубликованные."""
+    results = await asyncio.gather(
+        *(fetch_rss_links(session, f) for f in RSS_FEEDS), return_exceptions=True
+    )
+    links: List[str] = []
+    seen = set()
+    for res in results:
+        if isinstance(res, Exception) or not res:
+            continue
+        for url in res:
+            if url in seen:
+                continue
+            seen.add(url)
+            if state.is_url_posted(url) or state.is_posted(make_uid(url)):
+                continue
+            links.append(url)
+    logger.info(f"📰 RSS: {len(links)} свежих ссылок")
+    return links
+
 # ===== Получение статьи из источника =====
 async def fetch_article_from_source(session: aiohttp.ClientSession, url: str) -> Optional[FactItem]:
     if any(bad in url for bad in BANNED_DOMAINS):
@@ -905,10 +971,11 @@ FACT_PROMPT = """
 Если в тексте НЕТ конкретного факта/кейса — верни «SKIP».
 Если текст про новости, политику, суды, санкции, права человека — верни «SKIP».
 
-Темы, которые УЖЕ вышли в канале (не повторяй их и не пересказывай ту же мысль другими словами):
+Темы, которые УЖЕ вышли в канале (не повторяй тот же самый факт и тот же сюжет):
 {recent}
 
-Если статья про одну из этих тем — верни «SKIP».
+Если в статье ТОТ ЖЕ факт, что уже вышел, — верни «SKIP».
+Если тема близкая, но в статье есть НОВЫЙ факт/число/случай — пиши про новый факт, не отказывайся.
 
 Длина поста — строго 600–800 символов вместе с пробелами и эмодзи (абсолютный максимум 900).
 Лучше короче, чем оборвать мысль. Верни только текст поста, без пояснений.
@@ -1087,14 +1154,28 @@ async def main():
 
     async with aiohttp.ClientSession() as session:
         items: List[FactItem] = []
+        seen_uids: Set[str] = set()
 
-        for url in links[:60]:
-            item = await fetch_article_from_source(session, url)
-            if item and not state.is_posted(item.uid):
-                items.append(item)
+        def add_item(it: Optional[FactItem]):
+            if it and it.uid not in seen_uids and not state.is_posted(it.uid):
+                seen_uids.add(it.uid)
+                items.append(it)
 
+        # 1) Свежие статьи из RSS-лент — основной источник
+        rss_links = await collect_rss_candidates(session)
+        random.shuffle(rss_links)
+        for url in rss_links[:80]:
             if len(items) >= 30:
                 break
+            add_item(await fetch_article_from_source(session, url))
+
+        # 2) Старые источники — добор, если из RSS не набралось
+        if len(items) < 30:
+            random.shuffle(links)
+            for url in links:
+                if len(items) >= 30:
+                    break
+                add_item(await fetch_article_from_source(session, url))
 
         logger.info(f"📦 Got {len(items)} candidate articles")
 

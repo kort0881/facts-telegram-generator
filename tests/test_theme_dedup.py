@@ -74,6 +74,16 @@ def test_new_themes_pass():
     ), "новая тема (LHC) не должна блокироваться"
 
 
+def test_common_words_do_not_block_new_theme():
+    st = _state_with_first_posts()
+    # реальный случай прогона 26.12: слова «возник», «нибуд», «част» есть в старых постах,
+    # но сюжет другой — пост должен пройти
+    assert not st.is_repeated_theme(
+        "🌊 Тихоокеанский крик в Средиземье 🌊",
+        "Учёные выяснили, что это может возникнуть, если что-нибудь произойдёт в частях океана.",
+    ), "общие слова не повод пропускать пост"
+
+
 def test_extract_topic():
     assert fg.extract_topic(FEED[0][1]) == "math"
     assert fg.extract_topic("Фракталы Ньютона") == "math"
